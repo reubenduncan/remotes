@@ -10,7 +10,8 @@ import {
   child, command, endpoint, entries, errorMessage, local, location, parent, remotes, storage
 } from './rclone.mjs'
 import {RemoteWizard} from './remote-wizard.mjs'
-import {inProgress, jobs, launch, recentLog, stateDir, withTransferLock} from './transfers.mjs'
+import {canCancel, inProgress, jobs, launch, recentLog, requestCancellation, stateDir,
+  withTransferLock} from './transfers.mjs'
 
 const home = local(homedir())
 const filesystem = local(path.parse(homedir()).root)
@@ -147,12 +148,13 @@ function transferPercent(lines) {
   return null
 }
 
-function Progress({operations, running, percent, dimmed}) {
+function Progress({operations, running, cancelling, percent, dimmed}) {
   const width = 8
   const filled = percent === null ? 0 : Math.floor(percent * width / 100)
   const offset = Math.floor(Date.now() / 1000) % (width - 1)
   const bar = running && percent === null ? progressBar(width, 2, offset) : progressBar(width, filled)
-  const label = running ? percent === null ? '…' : percent + '%' : operations ? 'Queued' : 'Idle'
+  const label = running ? percent === null ? '…' : percent + '%' :
+    cancelling ? 'Cancelling' : operations ? 'Queued' : 'Idle'
   return line(bar + ' ' + label, {dimColor: dimmed})
 }
 
@@ -197,6 +199,7 @@ export function App({initialNames, initialPlaces, theme}) {
   const [remoteCursor, setRemoteCursor] = useState(0)
   const [jobCursor, setJobCursor] = useState(0)
   const [openedJob, setOpenedJob] = useState(null)
+  const [cancelTarget, setCancelTarget] = useState(null)
   const [notice, setNotice] = useState('')
   const [history, setHistory] = useState([])
   const [log, setLog] = useState([])
@@ -285,6 +288,9 @@ export function App({initialNames, initialPlaces, theme}) {
   const reviewRows = popupBodyHeight - 2 - (prompt ? 2 : 0)
   const lastReviewOffset = Math.max(0, review.length - reviewRows)
   const running = history.find(job => job.phase === 'running')
+  const cancelling = history.some(job => job.phase === 'cancelling')
+  const selectedJob = openedJob ? history.find(job => job.id === openedJob) : history[jobCursor]
+  const canCancelSelected = canCancel(selectedJob)
   const percent = progress && running?.id === progress.id ? progress.percent : null
   const place = places[lane]
   const listings = places.map((folder, index) => withParent(folder, folders[index].rows))
@@ -423,6 +429,19 @@ export function App({initialNames, initialPlaces, theme}) {
     })
   }
 
+  function cancelTransfer(id) {
+    setCancelTarget(null)
+    action(async () => {
+      if (!await requestCancellation(id)) {
+        setNotice('This transfer is no longer active.')
+        return
+      }
+      setHistory(old => old.map(job => job.id === id && canCancel(job)
+        ? {...job, phase: 'cancelling'} : job))
+      setNotice('')
+    })
+  }
+
   useInput((input, key) => {
     if (pending.current) return
     if (tooSmall) {
@@ -458,6 +477,11 @@ export function App({initialNames, initialPlaces, theme}) {
         !key.downArrow && !key.leftArrow && !key.rightArrow) {
         setValue(old => old + clean(input))
       }
+      return
+    }
+    if (cancelTarget) {
+      if (key.escape) setCancelTarget(null)
+      if (key.return) cancelTransfer(cancelTarget.id)
       return
     }
 
@@ -511,10 +535,11 @@ export function App({initialNames, initialPlaces, theme}) {
     }
     if (screen === 'jobs') {
       if (delta && !openedJob) setJobCursor(index => move(index, delta, history.length))
-      if (key.return && !openedJob && history[jobCursor]) {
+      if (key.return && !openedJob && selectedJob) {
         setLog([])
-        setOpenedJob(history[jobCursor].id)
+        setOpenedJob(selectedJob.id)
       }
+      if (letter === 'c' && canCancelSelected) setCancelTarget(selectedJob)
       return
     }
 
@@ -567,7 +592,7 @@ export function App({initialNames, initialPlaces, theme}) {
     )),
     h(Box, {flexGrow: 1}),
     line('[J] Transfers', {bold: true, inverse: focused && sidebarCursor === 'jobs', dimColor: dimmed}),
-    h(Progress, {operations, running, percent, dimmed}),
+    h(Progress, {operations, running, cancelling, percent, dimmed}),
     line(operations ? operations + ' in progress' : 'No active jobs', {dimColor: dimmed}),
     line('[M] Settings', {bold: true, inverse: focused && sidebarCursor === 'settings', dimColor: dimmed}))
   }
@@ -601,8 +626,15 @@ export function App({initialNames, initialPlaces, theme}) {
           [line('No rclone remotes configured.')]),
         h(Box, {flexGrow: 1})
       ]
+    } else if (cancelTarget) {
+      contents = [
+        line('Cancel transfer?', {bold: true, color: accent}),
+        line('Source  ' + location(cancelTarget.source), {wrap: 'truncate-middle'}),
+        line('To      ' + location(cancelTarget.destination), {wrap: 'truncate-middle'}),
+        line('Files already copied will stay at the destination.', {dimColor: true})
+      ]
     } else if (openedJob) {
-      const job = history.find(item => item.id === openedJob)
+      const job = selectedJob
       contents = [
         line('Transfer · ' + (job?.phase || 'unknown'), {bold: true, color: accent}),
         line(job ? 'Source  ' + location(job.source) : 'Transfer record unavailable', {wrap: 'truncate-middle'}),
@@ -647,6 +679,7 @@ export function App({initialNames, initialPlaces, theme}) {
 
   let keys
   if (wizard) keys = wizardKeys
+  else if (cancelTarget) keys = ['Enter Cancel transfer', 'Esc Keep transfer']
   else if (editor || prompt) keys = ['Enter Confirm', 'Esc Cancel', 'Ctrl+U Clear']
   else if (screen === 'sync') {
     keys = ['Enter Copy', 'O Allow updates', 'Esc Close', 'Q Quit']
@@ -657,7 +690,9 @@ export function App({initialNames, initialPlaces, theme}) {
       keys = ['↑↓', 'A Add', 'E Edit', 'D Del', 'T Test', 'R Reload', 'Esc', 'Q Quit']
     }
   } else if (screen === 'jobs') {
-    keys = openedJob ? ['Esc Back', 'Q Quit'] : ['↑↓ Select', 'Enter View log', 'Esc Close', 'Q Quit']
+    keys = openedJob ? [] : ['↑↓ Select', 'Enter View log']
+    if (canCancelSelected) keys.push('C Cancel')
+    keys.push(openedJob ? 'Esc Back' : 'Esc Close', 'Q Quit')
   } else if (treeFocus) {
     keys = ['Tab Pane', '↑↓ Select', '←→ Tree', 'Enter Open', 'G Go', 'R Refresh', 'Q Quit']
   } else {

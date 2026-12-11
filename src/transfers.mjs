@@ -21,7 +21,10 @@ const exec = promisify(execFile)
 const idPattern = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i
 const jobFile = id => path.join(stateDir, id + '.json')
 const logFile = id => path.join(stateDir, id + '.log')
-export const inProgress = job => ['starting', 'queued', 'running'].includes(job.phase)
+const cancelFile = id => path.join(stateDir, id + '.cancel')
+const cancelled = new Error('Transfer cancelled.')
+export const inProgress = job => ['starting', 'queued', 'running', 'cancelling'].includes(job.phase)
+export const canCancel = job => job?.cancellable === true && inProgress(job) && job.phase !== 'cancelling'
 
 async function linkPreviousState() {
   const previousName = 'synchronise'
@@ -56,23 +59,70 @@ async function save(job) {
   await fs.rename(temp, jobFile(job.id))
 }
 
-export async function withTransferLock(task, {wait = false} = {}) {
+async function readJob(id) {
+  if (!idPattern.test(id)) throw new Error('Invalid transfer ID')
+  return JSON.parse(await fs.readFile(jobFile(id), 'utf8'))
+}
+
+async function cancellationRequested(id) {
+  try {
+    await fs.access(cancelFile(id))
+    return true
+  } catch (error) {
+    if (error.code === 'ENOENT') return false
+    throw error
+  }
+}
+
+export async function requestCancellation(id) {
+  await stateReady()
+  const job = await readJob(id)
+  if (!canCancel(job) || job.pid && !await isAlive(job)) return false
+  // The worker reads the request and stops its own children, even after the TUI exits.
+  await fs.writeFile(cancelFile(id), '', {flag: 'a', mode: 0o600})
+  const current = await readJob(id)
+  if (inProgress(current)) return true
+  await fs.rm(cancelFile(id), {force: true})
+  return current.phase === 'cancelled'
+}
+
+function stopOnAbort(child, signal, killSignal = 'SIGTERM') {
+  if (!signal) return () => {}
+  let escalation
+  function stop() {
+    if (!child.kill(killSignal)) return
+    escalation = setTimeout(() => child.kill('SIGKILL'), 3000)
+    escalation.unref()
+  }
+  if (signal.aborted) stop()
+  else signal.addEventListener('abort', stop, {once: true})
+  return () => {
+    signal.removeEventListener('abort', stop)
+    clearTimeout(escalation)
+  }
+}
+
+export async function withTransferLock(task, {wait = false, signal} = {}) {
   await stateReady()
   await fs.mkdir(stateDir, {recursive: true, mode: 0o700})
+  signal?.throwIfAborted()
   if (lockHelper) {
     const child = spawn(lockHelper, ['hold', lockPath, wait ? 'wait' : 'try'], {
       stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true
     })
     child.stdin.on('error', () => {})
     const closed = once(child, 'close')
+    const stop = stopOnAbort(child, signal)
     try {
       const [result] = await Promise.race([once(child.stdout, 'data').then(() => ['locked']), closed])
+      signal?.throwIfAborted()
       if (result === 75) throw new Error('A transfer or remote settings change is in progress.')
       if (result !== 'locked') throw new Error('Could not acquire the transfer lock.')
+      stop()
       return await task()
     } finally {
       child.stdin.end()
-      await closed
+      await closed.finally(stop)
     }
   }
   requireLockSupport()
@@ -83,7 +133,9 @@ export async function withTransferLock(task, {wait = false} = {}) {
     const acquire = spawn('flock', ['--exclusive', ...flags, '3'], {
       stdio: ['ignore', 'ignore', 'ignore', lock.fd]
     })
-    const [code] = await once(acquire, 'close')
+    const stop = stopOnAbort(acquire, signal)
+    const [code] = await once(acquire, 'close').finally(stop)
+    signal?.throwIfAborted()
     if (code === 75) throw new Error('A transfer or remote settings change is in progress.')
     if (code !== 0) throw new Error('Could not acquire the transfer lock.')
     return await task(lock.fd)
@@ -130,7 +182,7 @@ async function lstatIfPresent(file) {
   }
 }
 
-async function checkLocalDestination(source, destination, isFile) {
+async function checkLocalDestination(source, destination, isFile, signal) {
   const root = await lstatIfPresent(destination.dir)
   if (!root) return
   if (isFile) {
@@ -144,6 +196,7 @@ async function checkLocalDestination(source, destination, isFile) {
   while (folders.length) {
     const folder = await fs.opendir(folders.pop())
     for await (const entry of folder) {
+      signal.throwIfAborted()
       const file = path.join(folder.path, entry.name)
       if (entry.isDirectory()) {
         folders.push(file)
@@ -159,21 +212,26 @@ async function checkLocalDestination(source, destination, isFile) {
   }
 }
 
-async function resolveLocalBackend(place, isFile) {
+function runCopyCommand(args, signal) {
+  signal.throwIfAborted()
+  const operation = command(args)
+  return operation.finally(stopOnAbort(operation.child, signal, 'SIGINT'))
+}
+
+async function resolveLocalBackend(place, isFile, signal) {
   if (place.remote === null) return place
   // Resolving an existing file as a backend can report its parent as the root.
   const directory = isFile ? parent(place) : place
-  const {stdout} = await command(['backend', 'features', '--', location(directory)])
+  const {stdout} = await runCopyCommand(['backend', 'features', '--', location(directory)], signal)
   const backend = JSON.parse(stdout)
   if (!backend.String?.startsWith('Local file system at ') || typeof backend.Root !== 'string') return place
   const resolved = local(path.resolve(backend.Root))
   return isFile ? child(resolved, path.posix.basename(place.dir)) : resolved
 }
 
-async function validate(source, destination, isFile) {
-  const [checkedSource, checkedDestination] = await Promise.all([
-    resolveLocalBackend(source, isFile), resolveLocalBackend(destination, isFile)
-  ])
+async function validate(source, destination, isFile, signal) {
+  const checkedSource = await resolveLocalBackend(source, isFile, signal)
+  const checkedDestination = await resolveLocalBackend(destination, isFile, signal)
   if (await overlap(checkedSource, checkedDestination)) {
     throw new Error('Choose source and destination paths that do not overlap.')
   }
@@ -182,12 +240,12 @@ async function validate(source, destination, isFile) {
     const stat = await fs.stat(source.dir)
     validSource = isFile ? stat.isFile() : stat.isDirectory()
   } else {
-    const {stdout} = await command(['lsjson', '--stat', '--', location(source)])
+    const {stdout} = await runCopyCommand(['lsjson', '--stat', '--', location(source)], signal)
     validSource = JSON.parse(stdout)?.IsDir === !isFile
   }
   if (!validSource) throw new Error(isFile ? 'Choose a source file.' : 'Choose a source directory.')
   if (checkedDestination.remote === null) {
-    await checkLocalDestination(checkedSource, checkedDestination, isFile)
+    await checkLocalDestination(checkedSource, checkedDestination, isFile, signal)
   }
 }
 
@@ -198,7 +256,7 @@ export async function launch(source, destination, overwrite = false, kind = 'dir
   await fs.mkdir(stateDir, {recursive: true, mode: 0o700})
   const job = {
     id: randomUUID(), source, destination, kind, overwrite: overwrite === true,
-    phase: 'starting', createdAt: Date.now()
+    phase: 'starting', createdAt: Date.now(), cancellable: true
   }
   await save(job)
   const worker = spawn(process.execPath, [cli, '--worker', job.id], {
@@ -216,10 +274,10 @@ export async function launch(source, destination, overwrite = false, kind = 'dir
   return job
 }
 
-async function copy(job, lockFd) {
+async function copy(job, lockFd, signal) {
   const isFile = job.kind === 'file'
-  await validate(job.source, job.destination, isFile)
-  const {stdout: flags} = await command(['help', 'flags'])
+  await validate(job.source, job.destination, isFile, signal)
+  const {stdout: flags} = await runCopyCommand(['help', 'flags'], signal)
   const optional = []
   if (/\s--no-update-dir-modtime\s/.test(flags)) optional.push('--no-update-dir-modtime')
   if (/\s--inplace\s/.test(flags)) optional.push('--inplace=false')
@@ -237,12 +295,15 @@ async function copy(job, lockFd) {
   const log = await fs.open(logFile(job.id), 'a', 0o600)
   try {
     // copy preserves empty subfolders but may skip creating an empty root.
-    if (!isFile) await command(['mkdir', '--', location(job.destination)])
+    if (!isFile) await runCopyCommand(['mkdir', '--', location(job.destination)], signal)
+    signal.throwIfAborted()
     const stdio = ['ignore', log.fd, log.fd]
     if (lockFd !== undefined) stdio.push(lockFd)
     const transfer = spawn(rclone, args, {stdio, windowsHide: true})
-    const [code, signal] = await once(transfer, 'close')
-    if (code !== 0) throw new Error('rclone exited with ' + (signal || 'status ' + code))
+    const stop = stopOnAbort(transfer, signal, 'SIGINT')
+    const [code, termination] = await once(transfer, 'close').finally(stop)
+    signal.throwIfAborted()
+    if (code !== 0) throw new Error('rclone exited with ' + (termination || 'status ' + code))
   } finally {
     await log.close()
   }
@@ -258,39 +319,45 @@ async function processIdentity(pid) {
   return stdout.trim() || undefined
 }
 
-async function finishCopy(job, lockFd) {
-  const identity = await processIdentity(process.pid)
-  await save({...job, phase: 'running', pid: process.pid, identity})
-  await copy(job, lockFd)
-  await save({...job, phase: 'done', finishedAt: Date.now()})
-}
-
 export async function work(id, alreadyLocked = false) {
-  if (!idPattern.test(id)) throw new Error('Invalid transfer ID')
   await stateReady()
-  const job = JSON.parse(await fs.readFile(jobFile(id), 'utf8'))
+  const job = await readJob(id)
   if (job.phase !== (alreadyLocked ? 'queued' : 'starting')) throw new Error('This transfer has already started')
-  try {
-    if (alreadyLocked) {
-      await finishCopy(job)
-      return
+
+  const controller = new AbortController()
+  const {signal} = controller
+  async function pollCancellation() {
+    try {
+      if (await cancellationRequested(id)) controller.abort(cancelled)
+    } catch (error) {
+      controller.abort(error)
     }
-    requireLockSupport()
+  }
+  const timer = setInterval(pollCancellation, 200)
+  try {
     const identity = await processIdentity(process.pid)
-    const queued = {...job, phase: 'queued', pid: process.pid, identity}
-    await save(queued)
-    if (lockHelper) {
-      // The helper holds the lock until the copy worker exits, independently of this launcher.
-      const worker = spawn(lockHelper, ['run', lockPath, process.execPath, cli, '--locked-worker', id], {
-        stdio: 'ignore', windowsHide: true
-      })
-      const [code, signal] = await once(worker, 'close')
-      if (code !== 0) throw new Error('Transfer worker exited with ' + (signal || 'status ' + code))
+    const active = {...job, pid: process.pid, identity}
+    async function finishCopy(lockFd) {
+      await pollCancellation()
+      signal.throwIfAborted()
+      await save({...active, phase: 'running'})
+      await copy(active, lockFd, signal)
+      await save({...active, phase: 'done', finishedAt: Date.now()})
+    }
+    if (alreadyLocked) {
+      await finishCopy()
     } else {
-      await withTransferLock(lockFd => finishCopy(queued, lockFd), {wait: true})
+      await save({...active, phase: 'queued'})
+      await pollCancellation()
+      await withTransferLock(finishCopy, {wait: true, signal})
     }
   } catch (error) {
-    await save({...job, phase: 'failed', error: errorMessage(error), finishedAt: Date.now()})
+    await save(signal.reason === cancelled
+      ? {...job, phase: 'cancelled', finishedAt: Date.now()}
+      : {...job, phase: 'failed', error: errorMessage(signal.reason ?? error), finishedAt: Date.now()})
+  } finally {
+    clearInterval(timer)
+    await fs.rm(cancelFile(id), {force: true}).catch(() => {})
   }
 }
 
@@ -319,6 +386,7 @@ export async function jobs() {
         job.pid && inProgress(job) && !await isAlive(job)) {
       return {...job, phase: 'interrupted'}
     }
+    if (canCancel(job) && await cancellationRequested(file.slice(0, -5))) return {...job, phase: 'cancelling'}
     return job
   }))
   return list.sort((a, b) => b.createdAt - a.createdAt)

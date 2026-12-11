@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import {execFile, spawnSync} from 'node:child_process'
+import {execFile, spawn, spawnSync} from 'node:child_process'
+import {once} from 'node:events'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -12,6 +13,15 @@ const supported = process.platform === 'linux' && spawnSync('flock', ['--version
   spawnSync('rclone', ['version']).status === 0
 const backend = new URL('../src/transfers.mjs', import.meta.url).href
 
+async function waitFor(check, message) {
+  for (let attempts = 0; attempts < 200; attempts++) {
+    const result = await check()
+    if (result) return result
+    await setTimeout(25)
+  }
+  assert.fail(message)
+}
+
 async function fixture(t) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'remotes-transfer-test-'))
   t.after(() => fs.rm(dir, {recursive: true}))
@@ -21,6 +31,9 @@ async function fixture(t) {
   const config = path.join(dir, 'rclone.conf')
   await Promise.all([fs.mkdir(src), fs.mkdir(dst), fs.writeFile(config, '')])
   const env = {...process.env, RCLONE_CONFIG: config, XDG_STATE_HOME: state}
+  function readJob(id) {
+    return fs.readFile(path.join(state, 'remotes', id + '.json'), 'utf8').then(JSON.parse)
+  }
   async function start(source, destination, overwrite, kind = 'directory') {
     const {stdout} = await exec(process.execPath, ['--input-type=module', '-e', [
       'const {launch} = await import(' + JSON.stringify(backend) + ')',
@@ -29,16 +42,20 @@ async function fixture(t) {
     ].join('\n'), JSON.stringify(source), JSON.stringify(destination), String(overwrite), kind], {env})
     return stdout.trim()
   }
-  async function finish(id) {
-    const statusFile = path.join(state, 'remotes', id + '.json')
-    for (let attempts = 0; attempts < 200; attempts++) {
-      const result = JSON.parse(await fs.readFile(statusFile, 'utf8'))
-      if (result.finishedAt) return result
-      await setTimeout(25)
-    }
-    assert.fail('Transfer did not finish: ' + await fs.readFile(statusFile, 'utf8'))
+  async function cancel(id) {
+    const {stdout} = await exec(process.execPath, ['--input-type=module', '-e', [
+      'const {requestCancellation} = await import(' + JSON.stringify(backend) + ')',
+      'console.log(await requestCancellation(process.argv[1]))'
+    ].join('\n'), id], {env})
+    return JSON.parse(stdout)
   }
-  return {src, dst, config, state, env, start, finish}
+  async function finish(id) {
+    return waitFor(async () => {
+      const result = await readJob(id)
+      return result.finishedAt && result
+    }, 'Transfer did not finish: ' + id)
+  }
+  return {src, dst, config, state, env, start, cancel, readJob, finish}
 }
 
 const local = dir => ({remote: null, dir})
@@ -184,4 +201,59 @@ test('a selected empty folder is created under its name', {skip: !supported}, as
   assert.equal(result.phase, 'done', result.error)
   assert.deepEqual(await fs.readdir(dst), ['selected folder'])
   assert.deepEqual(await fs.readdir(path.join(dst, 'selected folder')), [])
+})
+
+test('a queued transfer can be cancelled before the lock becomes available', {skip: !supported}, async t => {
+  const {src, dst, state, start, cancel, readJob, finish} = await fixture(t)
+  const locks = path.join(state, 'remotes')
+  await fs.mkdir(locks, {recursive: true})
+  const holder = spawn('flock', [path.join(locks, 'transfer.lock'), 'cat'])
+  const closed = once(holder, 'close')
+  try {
+    const locked = once(holder.stdout, 'data')
+    holder.stdin.write('ready\n')
+    await locked
+    await fs.writeFile(path.join(src, 'queued.txt'), 'leave at the source')
+    const id = await start(local(src), local(dst), false)
+    await waitFor(async () => (await readJob(id)).phase === 'queued', 'Transfer did not queue')
+    assert.equal(await cancel(id), true)
+    assert.equal((await finish(id)).phase, 'cancelled')
+    assert.deepEqual(await fs.readdir(dst), [])
+  } finally {
+    holder.stdin.end()
+    await closed
+  }
+})
+
+test('cancelling a running copy stops rclone and lets the next copy run', {skip: !supported}, async t => {
+  const {src, dst, state, env, start, cancel, finish} = await fixture(t)
+  env.RCLONE_BWLIMIT = '128k'
+  const file = path.join(src, 'slow.bin')
+  const preserved = path.join(dst, 'keep.txt')
+  await fs.writeFile(file, Buffer.alloc(1024 * 1024, 5))
+  await fs.writeFile(preserved, 'keep this')
+  const id = await start(local(file), local(path.join(dst, 'slow.bin')), false, 'file')
+  const log = path.join(state, 'remotes', id + '.log')
+  await waitFor(async () => {
+    const text = await fs.readFile(log, 'utf8').catch(error => {
+      if (error.code !== 'ENOENT') throw error
+      return ''
+    })
+    return text.split('\n').slice(0, -1).some(line => {
+      const stats = JSON.parse(line).stats
+      return stats?.bytes > 0 && stats.bytes < stats.totalBytes
+    })
+  }, 'rclone did not report a copy in progress')
+  assert.equal(await cancel(id), true)
+  assert.equal((await finish(id)).phase, 'cancelled')
+  assert.equal(await cancel(id), false)
+  assert.equal((await fs.stat(file)).size, 1024 * 1024)
+  assert.equal(await fs.readFile(preserved, 'utf8'), 'keep this')
+
+  const nextSource = path.join(src, 'fast.txt')
+  const nextDestination = path.join(dst, 'fast.txt')
+  await fs.writeFile(nextSource, 'copy after cancellation')
+  const next = await finish(await start(local(nextSource), local(nextDestination), false, 'file'))
+  assert.equal(next.phase, 'done', next.error)
+  assert.equal(await fs.readFile(nextDestination, 'utf8'), 'copy after cancellation')
 })

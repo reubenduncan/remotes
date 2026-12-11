@@ -56,6 +56,8 @@ For OAuth providers, the wizard shows the browser prompt or lets you paste the a
 
 Each transfer runs detached from the terminal. Jobs wait for a per-user lock so copies from separate remotes sessions run one at a time. The sidebar shows the running job's byte progress once rclone reports a total. Reopen the app on the same host and press **J** to see pending, running, and completed jobs.
 
+To stop a transfer, select it in the Transfers popup, press **C**, and confirm with **Enter**. You can also cancel from the transfer's log view. Files already copied stay at the destination.
+
 Records and logs use `$XDG_STATE_HOME/remotes` when set. The defaults are `~/.local/state/remotes` on Linux, `~/Library/Application Support/remotes` on macOS, and `%LOCALAPPDATA%\remotes` on Windows. Linux installations upgraded from the previous app name keep access to existing transfer history.
 
 The worker needs credentials and mounted storage that remain available after logout. Reboots and host policies that terminate all SSH session processes can interrupt jobs. Remotes serializes its own writes. Independent writers can still race with a copy to the same target.
