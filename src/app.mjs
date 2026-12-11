@@ -10,8 +10,10 @@ import {
   child, command, endpoint, entries, errorMessage, local, location, parent, remotes, storage
 } from './rclone.mjs'
 import {RemoteWizard} from './remote-wizard.mjs'
-import {canCancel, inProgress, jobs, launch, recentLog, requestCancellation, stateDir,
-  withTransferLock} from './transfers.mjs'
+import {
+  canCancel, inProgress, jobs, launch, recentLog, requestCancellation, stateDir, withTransferLock
+} from './transfers.mjs'
+import {availableUpdate, fetchLatestRelease, installedVersion, installUpdate, managedInstall} from './updates.mjs'
 
 const home = local(homedir())
 const filesystem = local(path.parse(homedir()).root)
@@ -163,6 +165,24 @@ function keyLegend(keys, width) {
   return stringWidth(spaced) <= width ? spaced : keys.join(' ')
 }
 
+function updateMessage(update) {
+  if (update.error) return update.error
+  if (update.phase === 'checking') return 'Checking GitHub…'
+  if (update.phase === 'ready') return 'Update installed. Reopen Remotes to use it.'
+  if (update.phase === 'current') return 'You’re running the latest release.'
+  if (update.phase === 'installing') {
+    if (update.progress?.phase === 'downloading') {
+      const {bytes = 0, total} = update.progress
+      const percent = total > 0 ? Math.min(100, Math.floor(bytes / total * 100)) : null
+      return percent === null ? 'Downloading · ' + size(bytes) :
+        'Downloading ' + progressBar(16, Math.floor(percent * 16 / 100)) + ' ' + percent + '%'
+    }
+    return update.progress?.phase === 'checking' ? 'Checking the staged installation…' : 'Verifying release…'
+  }
+  if (!managedInstall) return 'Download this release from GitHub.'
+  return update.release?.installable ? '' : 'This release has no signed package for this platform.'
+}
+
 function Popup({rows, width, panelHeight, accent, muted, keys, children}) {
   const background = Array(panelHeight).fill(' '.repeat(width)).join('\n')
   return h(Box, {
@@ -211,6 +231,11 @@ export function App({initialNames, initialPlaces, theme}) {
   const [editor, setEditor] = useState(null)
   const [transfer, setTransfer] = useState(null)
   const [reviewOffset, setReviewOffset] = useState(0)
+  const [update, setUpdate] = useState({phase: 'checking'})
+  const [notesOffset, setNotesOffset] = useState(0)
+  const checkingUpdate = useRef(false)
+
+  useEffect(() => { void checkForUpdate() }, [])
 
   useEffect(() => {
     const resize = () => setDimensions([stdout.columns || 80, stdout.rows || 24])
@@ -285,6 +310,13 @@ export function App({initialNames, initialPlaces, theme}) {
   const heightLimit = Math.min(wizard ? 25 : 19, Math.max(8, rows - 4))
   const panelHeight = screen === 'sync' ? Math.min(heightLimit, Math.max(12, review.length + 7)) : heightLimit
   const popupBodyHeight = panelHeight - 3
+  const notes = screen === 'updates' && update.release
+    ? wrapAnsi(update.release.notes.trim().slice(0, 16000).split('\n').map(clean).join('\n'),
+        popupWidth - 4, {hard: true}).split('\n')
+    : []
+  const notesRows = Math.max(1, popupBodyHeight - 7)
+  const lastNotesOffset = Math.max(0, notes.length - notesRows)
+  const canInstallUpdate = managedInstall && update.phase === 'available' && update.release?.installable
   const reviewRows = popupBodyHeight - 2 - (prompt ? 2 : 0)
   const lastReviewOffset = Math.max(0, review.length - reviewRows)
   const running = history.find(job => job.phase === 'running')
@@ -442,6 +474,31 @@ export function App({initialNames, initialPlaces, theme}) {
     })
   }
 
+  async function checkForUpdate(force = false) {
+    if (checkingUpdate.current) return
+    checkingUpdate.current = true
+    setUpdate({phase: 'checking'})
+    try {
+      const release = availableUpdate(await fetchLatestRelease({force}))
+      setUpdate({phase: release ? 'available' : 'current', release})
+      setNotesOffset(0)
+    } catch (error) {
+      setUpdate({phase: 'error', error: errorMessage(error)})
+    } finally {
+      checkingUpdate.current = false
+    }
+  }
+
+  async function applyUpdate(release) {
+    setUpdate({phase: 'installing', release})
+    try {
+      await installUpdate(release.version, progress => setUpdate({phase: 'installing', release, progress}))
+      setUpdate({phase: 'ready', release})
+    } catch (error) {
+      setUpdate({phase: 'available', release, error: errorMessage(error)})
+    }
+  }
+
   useInput((input, key) => {
     if (pending.current) return
     if (tooSmall) {
@@ -489,6 +546,7 @@ export function App({initialNames, initialPlaces, theme}) {
     if (letter === 'q') return exit()
     if (key.escape) {
       if (openedJob) setOpenedJob(null)
+      else if (screen === 'updates') setScreen('settings')
       else setScreen('browse')
       return
     }
@@ -510,6 +568,11 @@ export function App({initialNames, initialPlaces, theme}) {
       return
     }
     if (screen === 'settings') {
+      if (letter === 'u') {
+        setNotesOffset(0)
+        setScreen('updates')
+        return
+      }
       if (delta) setRemoteCursor(index => move(index, delta, names.length))
       if (letter === 'r') action(() => reloadRemotes(selectedRemote))
       if (letter === 'a' || letter === 'e' && selectedRemote) {
@@ -531,6 +594,14 @@ export function App({initialNames, initialPlaces, theme}) {
           await reloadRemotes()
         })
       })
+      return
+    }
+    if (screen === 'updates') {
+      if (delta) setNotesOffset(offset => move(offset, delta, lastNotesOffset + 1))
+      if (key.pageUp || key.pageDown) setNotesOffset(offset =>
+        move(offset, (key.pageUp ? -1 : 1) * notesRows, lastNotesOffset + 1))
+      if (letter === 'r' && !['checking', 'installing', 'ready'].includes(update.phase)) void checkForUpdate(true)
+      if (key.return && canInstallUpdate) void applyUpdate(update.release)
       return
     }
     if (screen === 'jobs') {
@@ -621,10 +692,25 @@ export function App({initialNames, initialPlaces, theme}) {
     } else if (screen === 'settings') {
       contents = [
         line('Remote settings', {bold: true, color: accent}),
-        ...(names.length ? visible(names, remoteCursor, popupBodyHeight - (prompt ? 3 : 1))
+        ...(names.length ? visible(names, remoteCursor, popupBodyHeight - (prompt ? 3 : 2))
           .map(([name, index]) => line(name + ':', {key: name, inverse: index === remoteCursor})) :
           [line('No rclone remotes configured.')]),
-        h(Box, {flexGrow: 1})
+        h(Box, {flexGrow: 1}),
+        !prompt && line('[U] Updates' + (update.release ? ' · ' + update.release.version +
+          (update.phase === 'ready' ? ' ready' : ' available') : ''), {color: accent})
+      ]
+    } else if (screen === 'updates') {
+      const release = update.release
+      const start = Math.min(notesOffset, lastNotesOffset)
+      contents = [
+        line('Updates', {bold: true, color: accent}),
+        line('Installed  ' + installedVersion),
+        release && line('Available  ' + release.version + (release.size ? '  ·  ' + size(release.size) : '')),
+        line(updateMessage(update) || ' ', {color: update.error ? 'red' : accent}),
+        release && line('Release notes', {bold: true}),
+        ...notes.slice(start, start + notesRows).map((note, index) => line(note, {key: index})),
+        ...(release ? wrapAnsi(release.url, popupWidth - 4, {hard: true}).split('\n')
+          .map((value, index) => line(value, {key: 'url-' + index, dimColor: true})) : [])
       ]
     } else if (cancelTarget) {
       contents = [
@@ -685,10 +771,16 @@ export function App({initialNames, initialPlaces, theme}) {
     keys = ['Enter Copy', 'O Allow updates', 'Esc Close', 'Q Quit']
     if (lastReviewOffset) keys.unshift('↑↓ Scroll')
   } else if (screen === 'settings') {
-    keys = ['↑↓ Select', 'A Add', 'E Edit', 'D Remove', 'T Test', 'R Reload', 'Esc Back', 'Q Quit']
+    keys = ['↑↓ Select', 'A Add', 'E Edit', 'D Remove', 'T Test', 'R Reload', 'U Updates', 'Esc Back', 'Q Quit']
     if (stringWidth(keyLegend(keys, popupWidth - 4)) > popupWidth - 4) {
-      keys = ['↑↓', 'A Add', 'E Edit', 'D Del', 'T Test', 'R Reload', 'Esc', 'Q Quit']
+      keys = ['↑↓', 'A Add', 'E Edit', 'D Del', 'T Test', 'R', 'U Updates', 'Esc', 'Q Quit']
     }
+  } else if (screen === 'updates') {
+    keys = []
+    if (lastNotesOffset) keys.push('↑↓ Notes')
+    if (canInstallUpdate) keys.push('Enter Install')
+    if (!['checking', 'installing', 'ready'].includes(update.phase)) keys.push('R Check now')
+    keys.push('Esc Settings')
   } else if (screen === 'jobs') {
     keys = openedJob ? [] : ['↑↓ Select', 'Enter View log']
     if (canCancelSelected) keys.push('C Cancel')
@@ -703,7 +795,9 @@ export function App({initialNames, initialPlaces, theme}) {
     tooSmall ? line('Remotes needs a 64 × 17 terminal. Q Quit.') : null,
     h(Box, {display: tooSmall ? 'none' : 'flex', flexDirection: 'column'},
     body(),
-    line(notice || ' ', {color: busy ? 'yellow' : undefined}),
+    line(notice || (update.phase === 'available' ? update.release.version + ' available · M Settings, U Updates' :
+      update.phase === 'ready' ? 'Update installed. Reopen Remotes to use it.' : ' '),
+    {color: busy ? 'yellow' : undefined}),
     line(dimmed ? ' ' : keyLegend(keys, columns), {color: theme.muted}),
     dimmed ? overlay(keys) : null))
 }

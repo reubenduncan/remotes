@@ -13,9 +13,9 @@ cleanup() {
 }
 
 main() {
-    version=${REMOTES_VERSION:-v1.0.0}
+    version=${REMOTES_VERSION:-v1.1.0}
     printf '%s\n' "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' ||
-        fail "Expected a version such as v1.0.0."
+        fail "Expected a version such as v1.1.0."
 
     case "$(uname -s)" in
         Linux) system=linux; extension=tar.gz ;;
@@ -28,6 +28,8 @@ main() {
         aarch64|arm64) arch=arm64 ;;
         *) fail "Unsupported architecture: $(uname -m)." ;;
     esac
+    native=remotes-launcher
+    if [ "$system" = windows ]; then native="$native.exe"; fi
     artifact="remotes-$version-$system-$arch.$extension"
     release=${REMOTES_RELEASE_URL:-https://github.com/reubenduncan/remotes/releases/download/$version}
     root=${REMOTES_INSTALL_ROOT:-${XDG_DATA_HOME:-$HOME/.local/share}/remotes}
@@ -67,6 +69,7 @@ main() {
     [ "${actual%% *}" = "$expected" ] || fail "SHA-256 mismatch for $artifact."
 
     target="$root/$version-$system-$arch"
+    bundle=$target
     if [ -L "$target" ]; then
         fail "$target is a symbolic link. Choose a different REMOTES_INSTALL_ROOT."
     elif [ ! -e "$target" ]; then
@@ -77,13 +80,46 @@ main() {
         fi
         [ -f "$work/remotes/src/cli.mjs" ] || fail "Archive is missing the Remotes application."
         chmod +x "$work/remotes/remotes"
-        mv -- "$work/remotes" "$target"
+        printf '%s\n' "$expected" > "$work/remotes/archive.sha256"
+        bundle="$work/remotes"
     elif [ ! -f "$target/src/cli.mjs" ] || [ ! -x "$target/remotes" ]; then
         fail "$target already exists and is incomplete. Choose a different REMOTES_INSTALL_ROOT."
     fi
 
+    entry="$target/remotes"
+    if [ -f "$bundle/bin/$native" ]; then
+        [ "$(cat "$bundle/archive.sha256")" = "$expected" ] ||
+            fail "This installed version has a different archive checksum."
+        curl -fsSL -- "${release%/}/SHA256SUMS.sig" > "$work/SHA256SUMS.sig"
+        managed="$root/launcher/$native"
+        mkdir -p -- "$root/launcher"
+        new_launcher=
+        if [ ! -e "$managed" ]; then
+            cp -- "$bundle/bin/$native" "$work/$native"
+            chmod +x "$work/$native"
+            mv -- "$work/$native" "$managed"
+            new_launcher=$managed
+        fi
+        manifest="$work/SHA256SUMS"
+        signature="$work/SHA256SUMS.sig"
+        if [ "$system" = windows ] && command -v cygpath >/dev/null 2>&1; then
+            manifest=$(cygpath -w "$manifest")
+            signature=$(cygpath -w "$signature")
+            bundle=$(cygpath -w "$bundle")
+        fi
+        if ! "$managed" --activate-installed "$version" "$manifest" "$signature" "$bundle"; then
+            if [ -n "$new_launcher" ]; then unlink "$new_launcher"; fi
+            fail "Could not activate $version."
+        fi
+        entry=$managed
+    elif [ -e "$root/current.json" ]; then
+        fail "Choose a managed release for this installation."
+    elif [ "$bundle" != "$target" ]; then
+        mv -- "$bundle" "$target"
+    fi
+
     wrapper=$(mktemp -d "$bin/.remotes.XXXXXX")
-    escaped=$(printf '%s' "$target/remotes" | sed "s/'/'\\\\''/g")
+    escaped=$(printf '%s' "$entry" | sed "s/'/'\\\\''/g")
     printf '#!/bin/sh\n# Managed by the Remotes installer.\nexec '\''%s'\'' "$@"\n' "$escaped" > "$wrapper/remotes"
     chmod +x "$wrapper/remotes"
     mv -f -- "$wrapper/remotes" "$launcher"

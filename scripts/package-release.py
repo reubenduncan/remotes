@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build the portable Remotes release archives and their checksum manifest."""
 
+import argparse
 import hashlib
 import json
 import os
@@ -85,7 +86,7 @@ def bundle_rclone(system, go_arch, bin_dir, work):
     binary.chmod(0o755)
 
 
-def build(target, version, work, common):
+def build(target, version, work, common, public_key):
     system, arch = target
     go_os = "darwin" if system == "macos" else system
     go_arch = "amd64" if arch == "x64" else arch
@@ -100,6 +101,10 @@ def build(target, version, work, common):
     binary = bin_dir / ("remotes-lock.exe" if system == "windows" else "remotes-lock")
     subprocess.run(["go", "build", "-trimpath", "-ldflags=-s -w", "-o", binary,
                     "./cmd/remotes-lock"], cwd=ROOT, check=True,
+                   env={**os.environ, "CGO_ENABLED": "0", "GOOS": go_os, "GOARCH": go_arch})
+    launcher_binary = bin_dir / ("remotes-launcher.exe" if system == "windows" else "remotes-launcher")
+    subprocess.run(["go", "build", "-trimpath", f"-ldflags=-s -w -X main.releasePublicKey={public_key}",
+                    "-o", launcher_binary, "./cmd/remotes-launcher"], cwd=ROOT, check=True,
                    env={**os.environ, "CGO_ENABLED": "0", "GOOS": go_os, "GOARCH": go_arch})
     bundle_node(system, arch, bin_dir, licenses, work)
     bundle_rclone(system, go_arch, bin_dir, work)
@@ -125,12 +130,24 @@ def build(target, version, work, common):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--signing-key", required=True, type=Path, help="Ed25519 private key in PEM format")
+    parser.add_argument("--output-dir", type=Path, default=ROOT / "dist")
+    args = parser.parse_args()
+    key = args.signing_key.resolve()
+    public_key = subprocess.check_output(
+        ["openssl", "pkey", "-in", key, "-pubout", "-outform", "DER"]
+    )
+    ed25519_prefix = bytes.fromhex("302a300506032b6570032100")
+    if not public_key.startswith(ed25519_prefix) or len(public_key) != len(ed25519_prefix) + 32:
+        raise ValueError("The release signing key must be Ed25519")
+    public_key = public_key[len(ed25519_prefix):].hex()
     manifest = ROOT / "package.json"
     version = json.loads(manifest.read_text())["version"]
-    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+    if not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version):
         raise ValueError("Expected a stable release version in package.json")
-    dist = ROOT / "dist"
-    dist.mkdir(exist_ok=True)
+    dist = args.output_dir.resolve()
+    dist.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".build-", dir=dist) as staging:
         work = Path(staging)
         common = work / "common"
@@ -149,12 +166,15 @@ def main():
         download(f"https://raw.githubusercontent.com/rclone/rclone/{RCLONE}/COPYING",
                  licenses / "rclone.txt", RCLONE_LICENSE)
         with ThreadPoolExecutor(max_workers=3) as pool:
-            builds = [pool.submit(build, target, version, work, common) for target in TARGETS]
+            builds = [pool.submit(build, target, version, work, common, public_key) for target in TARGETS]
             archives = [job.result() for job in builds]
         checksums = work / "SHA256SUMS"
         checksums.write_text("".join(f"{sha256(archive)}  {archive.name}\n" for archive in archives),
                              encoding="utf-8", newline="\n")
-        for item in [*archives, checksums]:
+        signature = work / "SHA256SUMS.sig"
+        subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", key,
+                        "-in", checksums, "-out", signature], check=True)
+        for item in [*archives, checksums, signature]:
             item.replace(dist / item.name)
 
 

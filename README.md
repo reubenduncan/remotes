@@ -4,17 +4,17 @@ A two-pane terminal file explorer for copying files and folders between disks an
 
 ## Install
 
-On Linux or macOS, install v1.0.0 from the raw GitHub script. The same command works in Git Bash on Windows.
+On Linux or macOS, install v1.1.0 from the raw GitHub script. The same command works in Git Bash on Windows.
 
 ```sh
-curl -fsSl https://raw.githubusercontent.com/reubenduncan/remotes/v1.0.0/install.sh | sh
+curl -fsSl https://raw.githubusercontent.com/reubenduncan/remotes/v1.1.0/install.sh | sh
 remotes
 remotes ~/photos backup:photos
 ```
 
 The installer checks the archive's SHA-256 digest before extracting it. It installs under `$XDG_DATA_HOME/remotes` (or `~/.local/share/remotes`) and puts a launcher in `~/.local/bin`. Add that directory to your `PATH` if needed. Use `REMOTES_INSTALL_ROOT` and `REMOTES_BIN_DIR` to choose other directories.
 
-You can also download an archive from [GitHub Releases](https://github.com/reubenduncan/remotes/releases/tag/v1.0.0). Builds are available for x64 and ARM64 on Linux (glibc), macOS, and Windows. Node.js and rclone are included.
+You can also download an archive from [GitHub Releases](https://github.com/reubenduncan/remotes/releases). Builds are available for x64 and ARM64 on Linux (glibc), macOS, and Windows. Node.js and rclone are included.
 
 - On Linux or macOS, extract the `.tar.gz` and run `./remotes/remotes` from a terminal.
 - On Windows, extract the `.zip` and run `.\remotes\remotes.cmd` from PowerShell or Command Prompt.
@@ -22,6 +22,14 @@ You can also download an archive from [GitHub Releases](https://github.com/reube
 The left pane starts in the current directory. The right pane starts at the first rclone remote or at your home directory. Browse under **Local filesystem** to reach mounted drives, or press **G** to enter their mount paths.
 
 Remotes uses the existing rclone configuration. You can point it at another file with `RCLONE_CONFIG` or select the rclone executable with `REMOTES_RCLONE`. An encrypted configuration requires `RCLONE_CONFIG_PASS` or rclone's password-command environment setting so the background worker can open it.
+
+## Updates
+
+Remotes checks GitHub for stable releases in the background, at most once a day on startup. Open Settings with **M**, then press **U** to see the available version and release notes, or **R** in the Updates screen to check immediately.
+
+On a managed install, press **Enter** in the Updates screen to download the signed package. Remotes verifies it and checks that the new version starts before switching the launcher. Reopen Remotes to use the update. Detached transfers keep their original binaries and can finish while you update. Run `remotes --rollback` from your terminal to switch to the previous managed version.
+
+Run the installer above once to upgrade a v1.0.0 install to the managed launcher. Portable archives and source checkouts show the release link for manual installation.
 
 ## Controls
 
@@ -93,6 +101,14 @@ npm start
 
 ## Build a release
 
-With Node.js, npm, curl, Go 1.22 or later, and Python 3.11 or later on your path, run `python3 scripts/package-release.py`. It checks the bundled runtime downloads against pinned SHA-256 digests and writes the six archives and `SHA256SUMS` to `dist/`.
+Install Node.js, npm, curl, Go 1.22 or later, Python 3.11 or later, and OpenSSL 3.0 or later. Before the first managed release, create and securely back up an Ed25519 signing key outside the repository.
 
-Publish the v1.0.0 tag and attach all six archives and `SHA256SUMS` to the GitHub release with that tag. The tag provides the raw installer script and the release provides its downloads.
+```sh
+umask 077
+openssl genpkey -algorithm Ed25519 -out /secure/path/remotes-release.pem
+python3 scripts/package-release.py --signing-key /secure/path/remotes-release.pem
+```
+
+Reuse the same key for later releases. The packager embeds its public key in the managed launcher, checks the bundled runtime downloads against pinned SHA-256 digests, and writes the six archives, `SHA256SUMS`, and `SHA256SUMS.sig` to `dist/`. Choose an output directory with `--output-dir` for test builds.
+
+Publish the release tag and attach all eight files to its GitHub release. The tag provides the raw installer script and the release provides the downloads. Use `go test ./...` to test the launcher and `npm test` to test the app.
