@@ -1,0 +1,24 @@
+{
+  "name": "remotes",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "A two-pane terminal file explorer and copy interface for rclone",
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "remotes": "./src/cli.mjs"
+  },
+  "scripts": {
+    "start": "node src/cli.mjs",
+    "check": "node --check src/cli.mjs && node --check src/app.mjs && node --check src/breadcrumb.mjs && node --check src/terminal-theme.mjs && node --check src/text-input.mjs && node --check src/remote-wizard.mjs && node --check src/remote-config.mjs && node --check src/rclone.mjs && node --check src/transfers.mjs && node --check src/platform.mjs",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "ink": "^6.8.0",
+    "react": "^19.2.0",
+    "string-width": "^8.3.0",
+    "wrap-ansi": "^9.0.2"
+  }
+}
