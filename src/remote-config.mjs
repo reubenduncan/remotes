@@ -6,9 +6,30 @@ import {withTransferLock} from './transfers.mjs'
 
 export async function listProviders(signal) {
   const {stdout} = await command(['config', 'providers'], {signal})
-  return JSON.parse(stdout).filter(provider => !provider.Hide)
-    .map(({Name: id, Description: label}) => ({id, label}))
+  return JSON.parse(stdout)
+    .map(({Name: id, Description: label, Hide: hidden, Options: options}) =>
+      ({id, label, hidden, options: options ?? []}))
     .sort((a, b) => a.label.localeCompare(b.label))
+}
+
+export function matchesProvider(filter, provider) {
+  if (!filter || !provider) return true
+  const exclude = filter.startsWith('!')
+  return filter.slice(Number(exclude)).split(',').includes(provider) !== exclude
+}
+
+export function providerOptions(provider, selected) {
+  const options = new Map()
+  for (const option of provider.options) {
+    // Bit 2 hides the option from the configurator. Bit 1 only hides its CLI flag.
+    if (option.Hide & 2 || !matchesProvider(option.Provider, selected)) continue
+    const earlier = options.get(option.Name)
+    // rclone can report several descriptions for one setting when no S3 provider is selected.
+    if (!earlier || (!selected && (!option.Provider || option.Provider.startsWith('!') && earlier.Provider))) {
+      options.set(option.Name, option)
+    }
+  }
+  return [...options.values()]
 }
 
 export function optionDefault(option) {
@@ -46,7 +67,7 @@ export async function prepareRemote(name, type, signal) {
   signal?.throwIfAborted()
   const directory = await fs.mkdtemp(path.join(tmpdir(), 'remotes-config-'))
   const config = path.join(directory, 'rclone.conf')
-  const draft = {name, type, snapshot, directory, config}
+  const draft = {name, type, snapshot, directory, config, current: {}}
   try {
     if (snapshot.contents) await fs.writeFile(config, snapshot.contents, {mode: 0o600})
     const {stdout} = await command(['--config', config, 'listremotes'], {signal})
@@ -56,15 +77,44 @@ export async function prepareRemote(name, type, signal) {
     }
     if (!type) {
       const {stdout} = await command(['--config', config, 'config', 'dump'], {signal})
-      if (!Object.hasOwn(JSON.parse(stdout), name)) {
+      const saved = JSON.parse(stdout)
+      if (!Object.hasOwn(saved, name)) {
         throw new Error('This remote is supplied outside the rclone configuration file.')
       }
+      draft.current = saved[name]
     }
     return draft
   } catch (error) {
     await discardRemote(draft)
     throw error
   }
+}
+
+export async function applyRemoteForm(draft, form, options = {}) {
+  options.signal?.throwIfAborted()
+  // Retrying the form starts from the same snapshot, even after a partial rclone run.
+  if (draft.snapshot.contents) await fs.writeFile(draft.config, draft.snapshot.contents, {mode: 0o600})
+  else await fs.rm(draft.config, {force: true})
+  const first = await configureRemote(draft, null, '', options)
+  return advanceRemoteForm(draft, form, first, options)
+}
+
+export async function advanceRemoteForm(draft, form, response, options = {}) {
+  while (form && response.State && response.Option && !response.Error) {
+    const field = response.Option
+    if (response.State === '*all-advanced' && field.Name === 'config_fs_advanced') {
+      response = await configureRemote(draft, response, String(form.advanced), options)
+      // Some versions offer advanced configuration again after the advanced fields.
+      form.advanced = false
+      continue
+    }
+    if (!response.State.startsWith('*all-set,') || !form.fields.has(field.Name)) break
+    const changed = form.values.has(field.Name)
+    const value = changed ? form.values.get(field.Name) : optionDefault(field)
+    if (!value && field.Required) break
+    response = await configureRemote(draft, response, value, {...options, keep: !changed})
+  }
+  return response
 }
 
 function scrub(message, value) {

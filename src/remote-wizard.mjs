@@ -1,58 +1,19 @@
 import {createElement as h, useEffect, useState} from 'react'
 import {Box, Text, useInput} from 'ink'
-import wrapAnsi from 'wrap-ansi'
 import {errorMessage} from './rclone.mjs'
 import {
-  configureRemote, discardRemote, isSecret, listProviders, optionDefault, prepareRemote, saveRemote
+  advanceRemoteForm, applyRemoteForm, configureRemote, discardRemote, isSecret, listProviders,
+  optionDefault, prepareRemote, saveRemote
 } from './remote-config.mjs'
+import {
+  choiceLabel, choiceOnly, chooseOption, helpLines, optionChoices, optionTitle, startOptionEdit, visibleItems
+} from './remote-fields.mjs'
+import {RemoteForm} from './remote-form.mjs'
 import {editText, startEdit, TextInput} from './text-input.mjs'
 
 const saving = 'Saving remote…'
 const clean = value => String(value).replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
 const line = (value, props) => h(Text, {wrap: 'truncate-end', ...props}, clean(value))
-
-function optionTitle(option) {
-  const titles = {
-    pass: 'Password',
-    config_fs_advanced: 'Advanced options',
-    config_is_local: 'Authorize in a browser on this machine?',
-    config_refresh_token: 'Refresh the stored authorization?',
-    config_token: 'Authorization result',
-    config_verification_code: 'Verification code',
-    config_driveid: 'Drive ID',
-    config_driveid_fixed: 'Drive ID'
-  }
-  return titles[option.Name] ?? option.Name.charAt(0).toUpperCase() + option.Name.slice(1).replaceAll('_', ' ')
-}
-
-function isBoolean(option) {
-  return option?.Type === 'bool' || typeof option?.Default === 'boolean'
-}
-
-function optionChoices(option) {
-  if (!option || isSecret(option)) return []
-  if (isBoolean(option)) {
-    return [{Value: 'true', Help: 'Yes'}, {Value: 'false', Help: 'No'}]
-  }
-  const examples = option.Examples || []
-  const initial = optionDefault(option)
-  if (option.Exclusive && initial && !examples.some(example => example.Value === initial)) {
-    return [{Value: initial, Help: 'Current value'}, ...examples]
-  }
-  return examples
-}
-
-function list(items, selected, count, render) {
-  const offset = Math.max(0, selected - count + 1)
-  return items.slice(offset, offset + count).map((item, index) =>
-    render(item, index + offset === selected, index + offset))
-}
-
-function helpLines(text, width) {
-  const safe = String(text || '').replace(/[^\S\n]/g, ' ')
-    .replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g, '')
-  return safe.trim() ? wrapAnsi(safe.trim(), Math.max(8, width), {hard: true}).split('\n') : []
-}
 
 export function RemoteWizard({remote, names, width, height, active, accent, onControls, onClose, onSaved}) {
   const [setup, setSetup] = useState({phase: remote ? 'start' : 'name', name: remote || ''})
@@ -61,16 +22,16 @@ export function RemoteWizard({remote, names, width, height, active, accent, onCo
   const [working, setWorking] = useState('')
   const [message, setMessage] = useState('')
   const [authUrl, setAuthUrl] = useState('')
-  const [session] = useState(() => ({controller: new AbortController(), draft: null, pending: null}))
-  const {phase, name, providers, response} = setup
+  const [session] = useState(() => ({controller: new AbortController(), draft: null, pending: null, form: null}))
+  const {phase, name, providers, provider, response} = setup
   const option = response?.Option
   const choices = optionChoices(option)
-  const exclusive = choices.length > 0 && (option.Exclusive || isBoolean(option))
+  const exclusive = choiceOnly(option, choices)
   const secret = option && isSecret(option)
   const text = editor.text.join('')
   const query = text.toLowerCase().trim()
   const filtered = phase === 'provider'
-    ? providers.filter(item => item.id.includes(query) || item.label.toLowerCase().includes(query))
+    ? providers.filter(item => !item.hidden && (item.id.includes(query) || item.label.toLowerCase().includes(query)))
       .sort((a, b) => Number(b.id === query) - Number(a.id === query))
     : []
   const stored = Boolean(secret && optionDefault(option))
@@ -86,6 +47,7 @@ export function RemoteWizard({remote, names, width, height, active, accent, onCo
   const canSelect = phase === 'provider' || phase === 'question' && choices.length > 0
 
   useEffect(() => {
+    if (phase === 'form') return
     const keys = []
     if (working !== saving) {
       if (!working && phase !== 'error') {
@@ -119,27 +81,32 @@ export function RemoteWizard({remote, names, width, height, active, accent, onCo
     const field = next.Option
     const nextChoices = optionChoices(field)
     const useHeadless = field?.Name === 'config_is_local' && (process.env.SSH_CONNECTION || process.env.SSH_TTY)
-    const initial = field && !isSecret(field) ? (useHeadless ? 'false' : optionDefault(field)) : ''
-    let selected = nextChoices.findIndex(choice => choice.Value === initial)
-    if (selected < 0 && nextChoices.length && (field.Exclusive || isBoolean(field))) selected = 0
     setSetup(old => ({
       ...old,
       phase: next.State ? 'question' : next.Error ? 'error' : 'save',
       response: next
     }))
     setHelpOffset(0)
-    setInput({editor: startEdit(nextChoices[selected]?.Value ?? initial), selected})
+    setInput(startOptionEdit(field, nextChoices, useHeadless ? 'false' : undefined))
   }
 
-  function begin(name, type) {
+  function begin(name, selectedProvider) {
     run('Opening configuration…', async signal => {
       if (session.draft) {
         await discardRemote(session.draft)
         session.draft = null
       }
-      session.draft = await prepareRemote(name, type, signal)
-      return configureRemote(session.draft, null, '', {signal})
-    }, showResponse)
+      session.draft = await prepareRemote(name, selectedProvider?.id, signal)
+      const metadata = selectedProvider || (await listProviders(signal)).find(item => item.id === session.draft.current.type)
+      if (!metadata) throw new Error('rclone did not describe the provider for this remote.')
+      return metadata
+    }, provider => setSetup({phase: 'form', name, provider}))
+  }
+
+  function submitForm(form) {
+    if (session.pending) return
+    session.form = form
+    run('Applying settings…', signal => applyRemoteForm(session.draft, form, {signal}), showResponse)
   }
 
   useEffect(() => {
@@ -158,11 +125,14 @@ export function RemoteWizard({remote, names, width, height, active, accent, onCo
       return
     }
     const browser = option?.Name === 'config_is_local' && value === 'true'
-    run(browser ? 'Waiting for browser authorization…' : 'Applying answer…',
-      signal => configureRemote(session.draft, response, value, {
+    run(browser ? 'Waiting for browser authorization…' : 'Applying answer…', async signal => {
+      const options = {
         signal, keep,
         onAuthUrl: url => { if (!signal.aborted) setAuthUrl(url) }
-      }), showResponse)
+      }
+      const next = await configureRemote(session.draft, response, value, options)
+      return advanceRemoteForm(session.draft, session.form, next, options)
+    }, showResponse)
   }
 
   function inputText(input, key) {
@@ -198,7 +168,7 @@ export function RemoteWizard({remote, names, width, height, active, accent, onCo
     } else if (phase === 'provider') {
       if (key.return) {
         const provider = filtered[selected]
-        if (provider) begin(name, provider.id)
+        if (provider) begin(name, provider)
       } else if (delta) {
         setInput(old => ({...old, selected: Math.max(0, Math.min(filtered.length - 1, old.selected + delta))}))
       } else {
@@ -216,10 +186,7 @@ export function RemoteWizard({remote, names, width, height, active, accent, onCo
       } else if (key.ctrl && input === 'x' && secret) {
         answer('')
       } else if (delta && choices.length) {
-        setInput(old => {
-          const selected = Math.max(0, Math.min(choices.length - 1, old.selected + delta))
-          return {selected, editor: startEdit(choices[selected].Value)}
-        })
+        setInput(old => chooseOption(choices, old.selected, delta))
         setHelpOffset(0)
         setMessage('')
       } else if (!exclusive && option) {
@@ -230,9 +197,15 @@ export function RemoteWizard({remote, names, width, height, active, accent, onCo
     } else if (phase === 'start' && key.return) {
       begin(remote)
     }
-  }, {isActive: active})
+  }, {isActive: active && phase !== 'form'})
 
   const title = remote ? 'Edit remote · ' + remote : name ? 'Set up remote · ' + name : 'Add remote'
+  if (phase === 'form') {
+    return h(RemoteForm, {
+      title, provider, current: session.draft.current, active, width, height, accent, working, message,
+      onControls, onClose, onContinue: submitForm
+    })
+  }
   let contents
   if (working) {
     contents = [
@@ -246,16 +219,15 @@ export function RemoteWizard({remote, names, width, height, active, accent, onCo
     contents = [
       line('Provider · type to filter'),
       h(TextInput, {editor, width}),
-      ...(filtered.length ? list(filtered, selected, height - 3 - Number(Boolean(message)), (item, current) =>
+      ...(filtered.length ? visibleItems(filtered, selected, height - 3 - Number(Boolean(message)), (item, current) =>
         line(item.id + '  ' + item.label, {key: item.id, inverse: current})) : [line('No matching providers.')])
     ]
   } else if (phase === 'question') {
     contents = [
       line(option ? optionTitle(option) + (option.Required ? ' (required)' : '') : 'Review rclone’s response', {bold: true}),
       hasEditor ? h(TextInput, {editor, width, masked: secret}) : null,
-      ...list(choices, selected, rowsForChoices, (choice, current, index) =>
-        line(choice.Help ? choice.Help.split('\n')[0] + (choice.Value === 'true' || choice.Value === 'false'
-          ? '' : ' · ' + choice.Value) : choice.Value, {key: 'choice:' + index, inverse: current})),
+      ...visibleItems(choices, selected, rowsForChoices, (choice, current, index) =>
+        line(choiceLabel(choice), {key: 'choice:' + index, inverse: current})),
       stored ? line('Stored value available', {dimColor: true}) : null,
       ...help.slice(firstHelpRow, firstHelpRow + helpHeight).map((entry, index) =>
         line(entry || ' ', {

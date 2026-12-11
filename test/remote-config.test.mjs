@@ -11,7 +11,8 @@ const root = await fs.mkdtemp(path.join(os.tmpdir(), 'remotes-config-test-'))
 process.env.XDG_STATE_HOME = path.join(root, 'state')
 after(() => fs.rm(root, {recursive: true}))
 const {command} = await import('../src/rclone.mjs')
-const {configureRemote, discardRemote, optionDefault, prepareRemote, saveRemote} =
+const {applyRemoteForm, configureRemote, discardRemote, listProviders, optionDefault, prepareRemote,
+  providerOptions, saveRemote} =
   await import('../src/remote-config.mjs')
 
 async function draftFor(t, name, type) {
@@ -99,4 +100,34 @@ test('a new SFTP password is obscured, and keeping it on edit preserves the stor
   assert.equal(optionDefault(question.Option), stored)
   await configureRemote(edit, question, stored, {keep: true})
   assert.equal((await readConfig(edit.config))['backup-sftp'].pass, stored)
+})
+
+test('the SFTP form applies basic and advanced changes while retaining unchanged credentials', {skip: !supported}, async t => {
+  process.env.RCLONE_CONFIG = path.join(root, 'sftp-form.conf')
+  const provider = (await listProviders()).find(item => item.id === 'sftp')
+  const fields = providerOptions(provider, '')
+  async function apply(draft, changes) {
+    const result = await applyRemoteForm(draft, {
+      fields: new Set(fields.map(field => field.Name)),
+      values: new Map(Object.entries(changes)),
+      advanced: fields.some(field => field.Advanced && Object.hasOwn(changes, field.Name))
+    })
+    assert.equal(result.State, '', result.Error)
+    assert.equal(result.Error, '')
+    await saveRemote(draft)
+  }
+
+  const create = await draftFor(t, 'backup-sftp', 'sftp')
+  const password = 'the form fixture password'
+  await apply(create, {host: 'sftp.example.invalid', pass: password, set_modtime: 'false'})
+  const {pass: stored, set_modtime: modtime} = (await readConfig())['backup-sftp']
+  assert.ok(stored && stored !== password)
+  assert.equal(modtime, 'false')
+
+  const edit = await draftFor(t, 'backup-sftp')
+  await apply(edit, {port: '2222'})
+  const updated = (await readConfig())['backup-sftp']
+  assert.equal(updated.port, '2222')
+  assert.equal(updated.pass, stored)
+  assert.equal(updated.set_modtime, modtime)
 })
