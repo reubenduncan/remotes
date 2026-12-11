@@ -7,13 +7,13 @@ import wrapAnsi from 'wrap-ansi'
 import {breadcrumb} from './breadcrumb.mjs'
 import {editText, startEdit, TextInput} from './text-input.mjs'
 import {
-  child, command, endpoint, entries, errorMessage, local, location, parent, remotes, storage
+  child, endpoint, entries, errorMessage, local, location, parent, remotes, storage
 } from './rclone.mjs'
-import {RemoteWizard} from './remote-wizard.mjs'
+import {Settings} from './settings.mjs'
 import {
-  canCancel, inProgress, jobs, launch, recentLog, requestCancellation, stateDir, withTransferLock
+  canCancel, inProgress, jobs, launch, recentLog, requestCancellation, stateDir
 } from './transfers.mjs'
-import {availableUpdate, fetchLatestRelease, installedVersion, installUpdate, managedInstall} from './updates.mjs'
+import {availableUpdate, fetchLatestRelease, installUpdate, managedInstall} from './updates.mjs'
 
 const home = local(homedir())
 const filesystem = local(path.parse(homedir()).root)
@@ -214,9 +214,7 @@ export function App({initialNames, initialPlaces, theme}) {
   const treeRequests = useRef(new Map())
   const [revision, setRevision] = useState(0)
   const [screen, setScreen] = useState('browse')
-  const [wizard, setWizard] = useState(null)
-  const [wizardKeys, setWizardKeys] = useState(['Esc Cancel'])
-  const [remoteCursor, setRemoteCursor] = useState(0)
+  const [settingsKeys, setSettingsKeys] = useState([])
   const [jobCursor, setJobCursor] = useState(0)
   const [openedJob, setOpenedJob] = useState(null)
   const [cancelTarget, setCancelTarget] = useState(null)
@@ -232,7 +230,6 @@ export function App({initialNames, initialPlaces, theme}) {
   const [transfer, setTransfer] = useState(null)
   const [reviewOffset, setReviewOffset] = useState(0)
   const [update, setUpdate] = useState({phase: 'checking'})
-  const [notesOffset, setNotesOffset] = useState(0)
   const checkingUpdate = useRef(false)
 
   useEffect(() => { void checkForUpdate() }, [])
@@ -301,22 +298,15 @@ export function App({initialNames, initialPlaces, theme}) {
   const leftWidth = Math.floor(mainWidth / 2)
   const dimmed = screen !== 'browse'
   const {accent} = theme
-  const popupWidth = Math.max(12, Math.min(wizard ? 104 : 92, columns - 6))
+  const popupWidth = Math.max(12, Math.min(screen === 'settings' ? 116 : 92, columns - 6))
   const review = screen === 'sync'
     ? ['Source       ' + location(transfer.source), 'Destination  ' + location(transfer.destination)]
       .map(row => wrapAnsi(clean(row), popupWidth - 4, {hard: true, trim: false}))
       .join('\n').split('\n')
     : []
-  const heightLimit = Math.min(wizard ? 25 : 19, Math.max(8, rows - 4))
+  const heightLimit = Math.min(screen === 'settings' ? 30 : 19, Math.max(8, rows - 4))
   const panelHeight = screen === 'sync' ? Math.min(heightLimit, Math.max(12, review.length + 7)) : heightLimit
   const popupBodyHeight = panelHeight - 3
-  const notes = screen === 'updates' && update.release
-    ? wrapAnsi(update.release.notes.trim().slice(0, 16000).split('\n').map(clean).join('\n'),
-        popupWidth - 4, {hard: true}).split('\n')
-    : []
-  const notesRows = Math.max(1, popupBodyHeight - 7)
-  const lastNotesOffset = Math.max(0, notes.length - notesRows)
-  const canInstallUpdate = managedInstall && update.phase === 'available' && update.release?.installable
   const reviewRows = popupBodyHeight - 2 - (prompt ? 2 : 0)
   const lastReviewOffset = Math.max(0, review.length - reviewRows)
   const running = history.find(job => job.phase === 'running')
@@ -329,7 +319,6 @@ export function App({initialNames, initialPlaces, theme}) {
   const listed = listings[lane]
   const paneCursor = Math.min(cursors[lane], listed.length - 1)
   const selected = listed[paneCursor]
-  const selectedRemote = names[remoteCursor]
   const tree = []
 
   function addTree(label, node, id, depth = 0) {
@@ -418,14 +407,13 @@ export function App({initialNames, initialPlaces, theme}) {
       })
   }
 
-  async function reloadRemotes(preferred) {
+  async function reloadRemotes() {
     const updated = await remotes()
-    const index = updated.indexOf(preferred)
     setNames(updated)
-    setRemoteCursor(old => index < 0 ? move(old, 0, updated.length) : index)
     setPlaces(old => old.map((place, index) =>
       place.remote === null || updated.includes(place.remote) ? place : index === 0 ? local(process.cwd()) : home))
     refresh()
+    return updated
   }
 
   function openOverlay(next) {
@@ -481,7 +469,6 @@ export function App({initialNames, initialPlaces, theme}) {
     try {
       const release = availableUpdate(await fetchLatestRelease({force}))
       setUpdate({phase: release ? 'available' : 'current', release})
-      setNotesOffset(0)
     } catch (error) {
       setUpdate({phase: 'error', error: errorMessage(error)})
     } finally {
@@ -546,7 +533,6 @@ export function App({initialNames, initialPlaces, theme}) {
     if (letter === 'q') return exit()
     if (key.escape) {
       if (openedJob) setOpenedJob(null)
-      else if (screen === 'updates') setScreen('settings')
       else setScreen('browse')
       return
     }
@@ -565,43 +551,6 @@ export function App({initialNames, initialPlaces, theme}) {
         if (text === 'OVERWRITE') sync(true)
         else setNotice('Overwrite permission was not granted.')
       })
-      return
-    }
-    if (screen === 'settings') {
-      if (letter === 'u') {
-        setNotesOffset(0)
-        setScreen('updates')
-        return
-      }
-      if (delta) setRemoteCursor(index => move(index, delta, names.length))
-      if (letter === 'r') action(() => reloadRemotes(selectedRemote))
-      if (letter === 'a' || letter === 'e' && selectedRemote) {
-        setWizardKeys(['Esc Cancel'])
-        setWizard({remote: letter === 'e' ? selectedRemote : null})
-        return
-      }
-      if (!selectedRemote) return
-      if (letter === 't') action(async () => {
-        setNotice('Testing ' + selectedRemote + '…')
-        await command(['lsf', '--max-depth=1', '--', selectedRemote + ':'])
-        setNotice('Connected to ' + selectedRemote + '.')
-      })
-      if (letter === 'd') ask('Type ' + selectedRemote + ' to remove its configuration', text => {
-        if (text !== selectedRemote) return setNotice('Remote removal cancelled.')
-        action(async () => {
-          await withTransferLock(() => command(['config', 'delete', '--', selectedRemote]))
-          setNotice('Removed ' + selectedRemote + ' from rclone config.')
-          await reloadRemotes()
-        })
-      })
-      return
-    }
-    if (screen === 'updates') {
-      if (delta) setNotesOffset(offset => move(offset, delta, lastNotesOffset + 1))
-      if (key.pageUp || key.pageDown) setNotesOffset(offset =>
-        move(offset, (key.pageUp ? -1 : 1) * notesRows, lastNotesOffset + 1))
-      if (letter === 'r' && !['checking', 'installing', 'ready'].includes(update.phase)) void checkForUpdate(true)
-      if (key.return && canInstallUpdate) void applyUpdate(update.release)
       return
     }
     if (screen === 'jobs') {
@@ -645,7 +594,7 @@ export function App({initialNames, initialPlaces, theme}) {
       else if (key.return && paneCursor === -1) editBreadcrumb()
       else if (key.return && selected?.IsDir) navigate(child(place, selected.Name))
     }
-  }, {isActive: !wizard || tooSmall})
+  }, {isActive: screen !== 'settings' || tooSmall})
 
   function sidebar() {
     const focused = screen === 'browse' && treeFocus
@@ -670,16 +619,13 @@ export function App({initialNames, initialPlaces, theme}) {
 
   function overlay(keys) {
     let contents
-    if (wizard) {
-      contents = [h(RemoteWizard, {
-        remote: wizard.remote, names, width: popupWidth - 4, height: popupBodyHeight, active: !tooSmall, accent,
-        onControls: setWizardKeys,
-        onClose: () => setWizard(null),
-        onSaved: name => {
-          setWizard(null)
-          setNotice('Saved remote ' + name + '.')
-          action(() => reloadRemotes(name))
-        }
+    if (screen === 'settings') {
+      contents = [h(Settings, {
+        names, width: popupWidth - 4, height: popupBodyHeight, active: !tooSmall, accent, muted: theme.muted,
+        update, updateStatus: updateMessage(update), updateSize: update.release?.size && size(update.release.size),
+        onControls: setSettingsKeys, onCheck: () => { void checkForUpdate(true) }, onInstall: applyUpdate,
+        onReload: reloadRemotes, onClose: () => setScreen('browse'), onQuit: exit,
+        onTransfers: () => openOverlay('jobs')
       })]
     } else if (screen === 'sync') {
       const start = Math.min(reviewOffset, lastReviewOffset)
@@ -688,29 +634,6 @@ export function App({initialNames, initialPlaces, theme}) {
         ...review.slice(start, start + reviewRows).map((row, index) => line(row, {key: index})),
         h(Box, {flexGrow: 1}),
         line(prompt ? 'Updates use rclone’s timestamps.' : 'Existing files are skipped by default.', {dimColor: true})
-      ]
-    } else if (screen === 'settings') {
-      contents = [
-        line('Remote settings', {bold: true, color: accent}),
-        ...(names.length ? visible(names, remoteCursor, popupBodyHeight - (prompt ? 3 : 2))
-          .map(([name, index]) => line(name + ':', {key: name, inverse: index === remoteCursor})) :
-          [line('No rclone remotes configured.')]),
-        h(Box, {flexGrow: 1}),
-        !prompt && line('[U] Updates' + (update.release ? ' · ' + update.release.version +
-          (update.phase === 'ready' ? ' ready' : ' available') : ''), {color: accent})
-      ]
-    } else if (screen === 'updates') {
-      const release = update.release
-      const start = Math.min(notesOffset, lastNotesOffset)
-      contents = [
-        line('Updates', {bold: true, color: accent}),
-        line('Installed  ' + installedVersion),
-        release && line('Available  ' + release.version + (release.size ? '  ·  ' + size(release.size) : '')),
-        line(updateMessage(update) || ' ', {color: update.error ? 'red' : accent}),
-        release && line('Release notes', {bold: true}),
-        ...notes.slice(start, start + notesRows).map((note, index) => line(note, {key: index})),
-        ...(release ? wrapAnsi(release.url, popupWidth - 4, {hard: true}).split('\n')
-          .map((value, index) => line(value, {key: 'url-' + index, dimColor: true})) : [])
       ]
     } else if (cancelTarget) {
       contents = [
@@ -764,23 +687,12 @@ export function App({initialNames, initialPlaces, theme}) {
   }
 
   let keys
-  if (wizard) keys = wizardKeys
+  if (screen === 'settings') keys = settingsKeys
   else if (cancelTarget) keys = ['Enter Cancel transfer', 'Esc Keep transfer']
   else if (editor || prompt) keys = ['Enter Confirm', 'Esc Cancel', 'Ctrl+U Clear']
   else if (screen === 'sync') {
     keys = ['Enter Copy', 'O Allow updates', 'Esc Close', 'Q Quit']
     if (lastReviewOffset) keys.unshift('↑↓ Scroll')
-  } else if (screen === 'settings') {
-    keys = ['↑↓ Select', 'A Add', 'E Edit', 'D Remove', 'T Test', 'R Reload', 'U Updates', 'Esc Back', 'Q Quit']
-    if (stringWidth(keyLegend(keys, popupWidth - 4)) > popupWidth - 4) {
-      keys = ['↑↓', 'A Add', 'E Edit', 'D Del', 'T Test', 'R', 'U Updates', 'Esc', 'Q Quit']
-    }
-  } else if (screen === 'updates') {
-    keys = []
-    if (lastNotesOffset) keys.push('↑↓ Notes')
-    if (canInstallUpdate) keys.push('Enter Install')
-    if (!['checking', 'installing', 'ready'].includes(update.phase)) keys.push('R Check now')
-    keys.push('Esc Settings')
   } else if (screen === 'jobs') {
     keys = openedJob ? [] : ['↑↓ Select', 'Enter View log']
     if (canCancelSelected) keys.push('C Cancel')

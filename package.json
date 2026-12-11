@@ -12,7 +12,7 @@
   },
   "scripts": {
     "start": "node src/cli.mjs",
-    "check": "node --check src/cli.mjs && node --check src/app.mjs && node --check src/breadcrumb.mjs && node --check src/terminal-theme.mjs && node --check src/text-input.mjs && node --check src/remote-wizard.mjs && node --check src/remote-config.mjs && node --check src/remote-fields.mjs && node --check src/remote-form.mjs && node --check src/rclone.mjs && node --check src/transfers.mjs && node --check src/platform.mjs && node --check src/updates.mjs",
+    "check": "node --check src/cli.mjs && node --check src/app.mjs && node --check src/breadcrumb.mjs && node --check src/terminal-theme.mjs && node --check src/text-input.mjs && node --check src/remote-wizard.mjs && node --check src/remote-config.mjs && node --check src/remote-fields.mjs && node --check src/remote-form.mjs && node --check src/settings.mjs && node --check src/rclone.mjs && node --check src/transfers.mjs && node --check src/platform.mjs && node --check src/updates.mjs",
     "test": "node --test"
   },
   "dependencies": {

@@ -25,9 +25,9 @@ Remotes uses the existing rclone configuration. You can point it at another file
 
 ## Updates
 
-Remotes checks GitHub for stable releases in the background, at most once a day on startup. Open Settings with **M**, then press **U** to see the available version and release notes, or **R** in the Updates screen to check immediately.
+Remotes checks GitHub for stable releases in the background, at most once a day on startup. Open Settings with **M** and select **Updates** in the left column or press **U**. The right panel shows the available version and release notes. Press **R** to check immediately.
 
-On a managed install, press **Enter** in the Updates screen to download the signed package. Remotes verifies it and checks that the new version starts before switching the launcher. Reopen Remotes to use the update. Detached transfers keep their original binaries and can finish while you update. Run `remotes --rollback` from your terminal to switch to the previous managed version.
+On a managed install, focus the Updates panel with **Enter** or **Tab**, then press **Enter** to download the signed package. Remotes verifies it and checks that the new version starts before switching the launcher. Reopen Remotes to use the update. Detached transfers keep their original binaries and can finish while you update. Run `remotes --rollback` from your terminal to switch to the previous managed version.
 
 Run the installer above once to upgrade a v1.0.0 install to the managed launcher. Portable archives and source checkouts show the release link for manual installation.
 
@@ -56,9 +56,9 @@ Settings, Transfers, and Sync open in centered popups with their controls at the
 
 Press **Space** with a file or folder selected. The review shows the exact destination inside the other pane's open directory. A selected folder is copied under its existing name. **Enter** starts a copy that skips existing destination files. Choose **O** and type **OVERWRITE** to authorise updates. Rclone skips newer destination files using the backend's timestamp precision. Different-sized files with timestamps inside that precision can be treated as updates. Both modes keep source and destination-only files.
 
-In Remote settings, **A** adds a remote and **E** opens the selected remote's form. When adding a remote, type to filter the provider list. Use **↑** and **↓** to move through the form and **Enter** to edit a field. Press **A** to show advanced options. Existing values are filled in and credentials are masked. In a field with choices, use **↑** and **↓** to fill in the highlighted value, or type a custom value when the provider allows one. Press **Enter** to apply the field to the draft, or **Esc** to go back.
+In Settings, use **↑** and **↓** to select a remote in the left column. Its form appears on the right. Press **Enter** or **Tab** to focus the form, or press **A** from the left column to add a remote. When adding a remote, type to filter the provider list. Use **↑** and **↓** to move through the form and **Enter** to edit a field. Press **A** inside the form to show advanced options. Existing values are filled in and credentials are masked. In a field with choices, use **↑** and **↓** to fill in the highlighted value, or type a custom value when the provider allows one. Press **Enter** to apply the field to the draft, or **Esc** to go back.
 
-Press **Ctrl+S** in the form to continue. If rclone needs more information, it shows the next question in the same popup. This includes choices fetched after sign-in, such as OneDrive drives. Use **PgUp** and **PgDn** to scroll help on these questions. Select **Save** to apply the changes or press **Esc** from the form or follow-up question to discard the draft.
+Press **Ctrl+S** in the form to continue. If rclone needs more information, it shows the next question in the right panel. This includes choices fetched after sign-in, such as OneDrive drives. Use **PgUp** and **PgDn** to scroll help on these questions. Select **Save** to apply the changes. Press **Esc** from the form or follow-up question to discard the draft and return to the left column.
 
 For OAuth providers, the wizard shows the browser prompt or lets you paste the authorization result from a browser-capable machine. SSH sessions default to the second option. **D** asks you to type the remote's name before removing it. **T** tests the selected remote with a read-only root listing.
 

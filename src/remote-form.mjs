@@ -129,13 +129,14 @@ export function RemoteForm({
     return visibleItems(rows, index, count, (option, focused) => {
       if (option === advancedRow) {
         return line((advanced ? 'Hide' : 'Show') + ' advanced options (' + advancedFields.length + ')',
-          {key: 'advanced', color: accent, inverse: focused})
+          {key: 'advanced', color: accent, inverse: active && focused})
       }
       const value = fieldValue(option)
       const display = value ? isSecret(option) ? '••••••••' : value : option.Required ? 'Required' : 'Not set'
       return h(Box, {key: option.Name},
-        h(Box, {width: labelWidth, flexShrink: 0}, line(optionTitle(option), {inverse: focused})),
-        h(Box, {width: width - labelWidth, flexShrink: 0}, line(display, {inverse: focused})))
+        h(Box, {width: labelWidth, flexShrink: 0}, line(optionTitle(option), {inverse: active && focused})),
+        h(Box, {width: width - labelWidth, flexShrink: 0},
+          line(display, {inverse: active && focused, wrap: 'truncate-middle'})))
     })
   }
 

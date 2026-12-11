@@ -15,7 +15,9 @@ const saving = 'Saving remote…'
 const clean = value => String(value).replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
 const line = (value, props) => h(Text, {wrap: 'truncate-end', ...props}, clean(value))
 
-export function RemoteWizard({remote, names, width, height, active, accent, onControls, onClose, onSaved}) {
+export function RemoteWizard({
+  remote, names, width, height, active, accent, loadProviders = listProviders, onControls, onClose, onSaved
+}) {
   const [setup, setSetup] = useState({phase: remote ? 'start' : 'name', name: remote || ''})
   const [{editor, selected}, setInput] = useState(() => ({editor: startEdit(''), selected: -1}))
   const [helpOffset, setHelpOffset] = useState(0)
@@ -97,7 +99,8 @@ export function RemoteWizard({remote, names, width, height, active, accent, onCo
         session.draft = null
       }
       session.draft = await prepareRemote(name, selectedProvider?.id, signal)
-      const metadata = selectedProvider || (await listProviders(signal)).find(item => item.id === session.draft.current.type)
+      const metadata = selectedProvider || (await loadProviders(signal))
+        .find(item => item.id === session.draft.current.type)
       if (!metadata) throw new Error('rclone did not describe the provider for this remote.')
       return metadata
     }, provider => setSetup({phase: 'form', name, provider}))
@@ -161,7 +164,7 @@ export function RemoteWizard({remote, names, width, height, active, accent, onCo
       if (names.some(existing => existing.toLowerCase() === name.toLowerCase())) {
         return setMessage('A remote named ' + name + ' already exists.')
       }
-      run('Loading providers…', listProviders, providers => {
+      run('Loading providers…', loadProviders, providers => {
         setSetup({phase: 'provider', name, providers})
         setInput({editor: startEdit(''), selected: 0})
       })
